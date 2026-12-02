@@ -91,7 +91,7 @@ jobs:
       - name: Pull container images
         run: |
           docker pull ghcr.io/${{ github.repository }}/r-scraper:latest
-          docker pull ghcr.io/bubuntux/nordlynx:latest
+          docker pull qmcgaw/gluetun:latest
 
       - name: Exchange NordVPN token for NordLynx private key
         env:
@@ -125,59 +125,43 @@ jobs:
           RUNNER_IP=$(curl -fsSL --max-time 15 https://api.ipify.org)
           echo "Host runner IP: $RUNNER_IP"
 
-          curl -fsSL --max-time 15 https://api.nordvpn.com/v1/servers/countries > /tmp/nord_countries.json
-          COUNTRY_COUNT=$(jq 'length' /tmp/nord_countries.json)
-          echo "Loaded $COUNTRY_COUNT NordVPN countries."
+          VPN_COUNTRIES=("United States" "Germany" "Netherlands" "United Kingdom" "Canada" "Switzerland" "Sweden" "France" "Spain" "Italy" "Poland" "Austria" "Belgium" "Denmark" "Norway" "Finland" "Ireland" "Australia" "Japan" "Brazil")
 
           rotate_vpn() {
             local prev_ip="${1:-}"
-            local attempt idx cid cname recs station pubkey poll_i candidate_ip
+            local attempt idx cname poll_i candidate_ip
             VPN_IP=""
 
-            for attempt in $(seq 1 15); do
-              idx=$((RANDOM % COUNTRY_COUNT))
-              cid=$(jq -r ".[$idx].id" /tmp/nord_countries.json)
-              cname=$(jq -r ".[$idx].name" /tmp/nord_countries.json)
-              echo "NordLynx rotation attempt ${attempt}/15: trying ${cname} (country_id=${cid})..."
-
-              recs=$(curl -fsSL --max-time 15 "https://api.nordvpn.com/v1/servers/recommendations?filters%5Bservers_technologies%5D%5Bidentifier%5D=wireguard_udp&filters%5Bcountry_id%5D=${cid}&limit=5" || true)
-              station=$(jq -r '.[0].station // empty' <<< "$recs" 2>/dev/null || true)
-              pubkey=$(jq -r '.[0].technologies[]? | select(.identifier=="wireguard_udp") | .metadata[]? | select(.name=="public_key") | .value' <<< "$recs" 2>/dev/null | head -n 1 || true)
-
-              if [ -z "$station" ] || [ -z "$pubkey" ]; then
-                echo "No WireGuard server recommendation returned for ${cname}; trying another country."
-                continue
-              fi
+            for attempt in $(seq 1 6); do
+              idx=$((RANDOM % ${#VPN_COUNTRIES[@]}))
+              cname="${VPN_COUNTRIES[$idx]}"
+              echo "NordLynx rotation attempt ${attempt}/6 via gluetun: trying ${cname}..."
 
               docker rm -f nordlynx >/dev/null 2>&1 || true
               docker run -d --name nordlynx \
                 --cap-add=NET_ADMIN \
-                --cap-add=NET_RAW \
-                --sysctl net.ipv4.conf.all.src_valid_mark=1 \
-                --sysctl net.ipv4.conf.all.rp_filter=2 \
-                --sysctl net.ipv6.conf.all.disable_ipv6=1 \
-                -v /tmp/nordlynx.key:/run/secrets/nordlynx.key:ro \
-                -e PRIVATE_KEY_FILE=/run/secrets/nordlynx.key \
-                -e PUBLIC_KEY="${pubkey}" \
-                -e END_POINT="${station}:51820" \
-                -e DNS="1.1.1.1,8.8.8.8" \
-                ghcr.io/bubuntux/nordlynx:latest >/dev/null
+                --device /dev/net/tun:/dev/net/tun \
+                -e VPN_SERVICE_PROVIDER=nordvpn \
+                -e VPN_TYPE=wireguard \
+                -e WIREGUARD_PRIVATE_KEY="$(cat /tmp/nordlynx.key)" \
+                -e SERVER_COUNTRIES="${cname}" \
+                qmcgaw/gluetun:latest >/dev/null
 
-              for poll_i in $(seq 1 6); do
+              for poll_i in $(seq 1 8); do
                 sleep 3
                 candidate_ip=$(docker run --rm --network container:nordlynx ghcr.io/${{ github.repository }}/r-scraper:latest curl -fsSL --max-time 8 https://api.ipify.org 2>/dev/null || true)
                 if [ -n "$candidate_ip" ] && [ "$candidate_ip" != "$RUNNER_IP" ] && [ "$candidate_ip" != "$prev_ip" ]; then
                   VPN_IP="$candidate_ip"
-                  echo "VPN connected via ${cname} (${station}): IP=${VPN_IP}"
+                  echo "VPN connected via ${cname} (gluetun): IP=${VPN_IP}"
                   return 0
                 fi
               done
 
-              echo "NordLynx tunnel check did not verify a new IP for ${cname}."
+              echo "Gluetun tunnel check did not verify a new IP for ${cname}."
               docker logs --tail 20 nordlynx || true
             done
 
-            echo "All 15 nordlynx attempts failed; falling back to qmcgaw/gluetun:latest..."
+            echo "All 6 country-pinned attempts failed; trying unpinned qmcgaw/gluetun:latest..."
             docker rm -f nordlynx >/dev/null 2>&1 || true
             docker run -d --name nordlynx \
               --cap-add=NET_ADMIN \
@@ -192,13 +176,13 @@ jobs:
               candidate_ip=$(docker run --rm --network container:nordlynx ghcr.io/${{ github.repository }}/r-scraper:latest curl -fsSL --max-time 8 https://api.ipify.org 2>/dev/null || true)
               if [ -n "$candidate_ip" ] && [ "$candidate_ip" != "$RUNNER_IP" ] && [ "$candidate_ip" != "$prev_ip" ]; then
                 VPN_IP="$candidate_ip"
-                echo "VPN connected via gluetun fallback: IP=${VPN_IP}"
+                echo "VPN connected via unpinned gluetun: IP=${VPN_IP}"
                 return 0
               fi
             done
 
             docker logs --tail 40 nordlynx || true
-            echo "::error::Failed to establish a working VPN tunnel via both nordlynx and gluetun"
+            echo "::error::Failed to establish a working VPN tunnel via qmcgaw/gluetun:latest"
             return 1
           }
 
@@ -253,4 +237,4 @@ jobs:
         if: always()
         run: |
           docker rm -f nordlynx >/dev/null 2>&1 || true
-          rm -f /tmp/nordlynx.key /tmp/nord_creds.json /tmp/nord_countries.json
+          rm -f /tmp/nordlynx.key /tmp/nord_creds.json

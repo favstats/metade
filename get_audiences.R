@@ -411,10 +411,34 @@ if(skip){
       
       
       # } else {
-      wtm_data <-  readr::read_csv("https://github.com/favstats/meta_ad_targeting/raw/refs/heads/main/data/wtm_advertisers.csv")
-      wtm_data <- wtm_data %>% 
-        # mutate(cntry = stringr::str_to_upper(countries.alpha2)) %>% 
-        filter(cntry == the_cntry)
+      wtm_data <- tryCatch({
+        if (file.exists("data/wtm_advertisers.csv")) {
+          raw_wtm <- readr::read_csv("data/wtm_advertisers.csv", show_col_types = FALSE)
+          if ("cntry" %in% names(raw_wtm) && "page_id" %in% names(raw_wtm)) {
+            raw_wtm %>%
+              mutate(page_id = as.character(page_id), cntry = stringr::str_to_upper(as.character(cntry))) %>%
+              filter(cntry == the_cntry)
+          } else if ("countries.alpha2" %in% names(raw_wtm)) {
+            raw_wtm %>%
+              mutate(cntry = stringr::str_to_upper(as.character(countries.alpha2))) %>%
+              filter(cntry == the_cntry) %>%
+              transmute(
+                page_id = as.character(advertisers_platforms.advertiser_platform_ref),
+                page_name = as.character(name),
+                party = as.character(entities.short_name),
+                sources = "wtm",
+                cntry = cntry
+              )
+          } else {
+            tibble(no_data = TRUE)
+          }
+        } else {
+          tibble(no_data = TRUE)
+        }
+      }, error = function(e) {
+        message("WTM local read warning: ", e$message)
+        tibble(no_data = TRUE)
+      })
       
       polsample <- readRDS("data/polsample.rds")
       
@@ -423,6 +447,9 @@ if(skip){
         mutate(sources = "tep") %>%
         rename(party = name_short)
       
+      if ("page_id" %in% names(last7)) {
+        last7 <- last7 %>% mutate(page_id = as.character(page_id))
+      }
       
       all_dat <- bind_rows(wtm_data) %>%
         bind_rows(tep_dat) %>%
