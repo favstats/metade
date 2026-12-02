@@ -511,94 +511,140 @@ delete_asset_by_filename <- function(owner, repo, release_id, filename, .token  
 # asset <- purrr::keep(assets, ~ .x$name == "2024-03-16.parquet")
 
 
-pb_upload_file_fr <- function (file, repo, tag, .token = gh::gh_token(), releases, dir = NULL, skip  = F) {
-  # Construct the file path
-  file_path <- do.call(file.path, compact(list(dir, file)))
-  
-  # Check if the file exists
+ensure_release <- function(repo, tag, body = "Data release", .token = Sys.getenv("GITHUB_PAT", unset = gh::gh_token())) {
+  if (!nzchar(.token)) {
+    .token <- gh::gh_token()
+  }
+  r <- strsplit(repo, "/")[[1]]
+  release <- tryCatch(
+    gh::gh(
+      "/repos/:owner/:repo/releases/tags/:tag",
+      owner = r[[1]],
+      repo = r[[2]],
+      tag = tag,
+      .token = .token
+    ),
+    error = function(e) {
+      if (!grepl("404", conditionMessage(e), fixed = TRUE)) {
+        stop(e)
+      }
+      NULL
+    }
+  )
+
+  if (!is.null(release)) {
+    return(release)
+  }
+
+  message("Creating missing release ", tag, " in ", repo)
+  tryCatch(
+    gh::gh(
+      "POST /repos/:owner/:repo/releases",
+      owner = r[[1]],
+      repo = r[[2]],
+      tag_name = tag,
+      name = tag,
+      body = body,
+      draft = FALSE,
+      prerelease = FALSE,
+      .token = .token
+    ),
+    error = function(e) {
+      if (grepl("422", conditionMessage(e), fixed = TRUE)) {
+        return(
+          gh::gh(
+            "/repos/:owner/:repo/releases/tags/:tag",
+            owner = r[[1]],
+            repo = r[[2]],
+            tag = tag,
+            .token = .token
+          )
+        )
+      }
+      stop(e)
+    }
+  )
+}
+
+ensure_and_upload_release_asset <- function(file_path,
+                                            repo = "favstats/meta_ad_targeting",
+                                            tag,
+                                            body = "Data release",
+                                            overwrite = TRUE,
+                                            .token = Sys.getenv("GITHUB_PAT", unset = gh::gh_token())) {
   if (!file.exists(file_path)) {
     stop("File does not exist: ", file_path)
   }
-  # full_repos$file_name
-  # Obtain release information
-  # releases <- pb_releases(repo = repo, .token = .token)
-  upload_url <- releases$upload_url[releases$tag == tag][1]
-  # print(upload_url)
-  
-  if(is.na(upload_url)){
-    return(NULL)
+  if (!nzchar(.token)) {
+    .token <- gh::gh_token()
   }
-  # Set up the request
-  rsd <- httr::POST(
-    # "POST",
-    url = sub("\\{.+$", "", upload_url),
-    query = list(name = basename(file_path)),
-    httr::add_headers(Authorization = paste("token", .token)),
-    body = httr::upload_file(file_path)
-  )
-  
-  # r <- piggyback:::parse_repo(repo)
+
   r <- strsplit(repo, "/")[[1]]
-  
-  if(!is.null(httr::content(rsd)$errors[[1]]$code)){
-    # tag <- "EE-last_7_days"
-    # print(httr::content(rsd)$errors[[1]])
-    
-    df <- releases[releases$tag == tag,]
-    
-    if(!skip){
-      
-      delete_asset_by_filename(owner = r[1], repo = r[2], release_id = df$release_id, filename = file_path)
-      
-      # df <- piggyback:::pb_info(repo = repo, tag = tag, .token = .token)
-      # i <- which(stringr::str_detect(dfs$file_name, str_remove(file_path, ".parquet")))
-      # if (length(i) > 0) {
-      # if (use_timestamps) {
-      #   local_timestamp <- fs::file_info(file_path)$modification_time
-      #   no_update <- local_timestamp <= df[i, "timestamp"]
-      #   if (no_update) {
-      #     cli::cli_warn("Matching or more recent version of {.file {file_path}} found on GH, not uploading.")
-      #     return(invisible(NULL))
-      #   }
-      # }
-      # if (overwrite) {
-      # gh::gh("DELETE /repos/:owner/:repo/releases/assets/:id", 
-      #        owner = r[1], repo = r[2], 
-      #        id = df$id[i], .token = .token)
-      # }
-      # else {
-      #   cli::cli_warn("Skipping upload of {.file {df$file_name[i]}} as file exists on GitHub and {.code overwrite = FALSE}")
-      #   return(invisible(NULL))
-      # }
-      # }
-      rsd <- httr::POST(
-        # "POST",
-        url = sub("\\{.+$", "", upload_url),
-        query = list(name = basename(file_path)),
-        httr::add_headers(Authorization = paste("token", .token)),
-        body = httr::upload_file(file_path)
-      )
-      
-      # } else {
-      #   print("already there so we skip")
-      # }
-      
-      httr::warn_for_status(rsd)
-      # invisible(rsd)
-      
-      return(rsd)
-      
-    }
-    
-    
-    
-    
+  release <- ensure_release(repo = repo, tag = tag, body = body, .token = .token)
+  upload_base <- sub("\\{.+$", "", release$upload_url)
+  asset_name <- basename(file_path)
+
+  post_asset <- function() {
+    httr::POST(
+      url = upload_base,
+      query = list(name = asset_name),
+      httr::add_headers(Authorization = paste("token", .token)),
+      body = httr::upload_file(file_path)
+    )
   }
-  
+
+  rsd <- post_asset()
+  if (httr::http_error(rsd)) {
+    status_code <- httr::status_code(rsd)
+    content_body <- tryCatch(httr::content(rsd), error = function(e) list())
+    err_codes <- if (is.list(content_body$errors)) {
+      vapply(content_body$errors, function(e) as.character(if (is.null(e$code)) "" else e$code), character(1))
+    } else {
+      character(0)
+    }
+
+    if (status_code == 422 && "already_exists" %in% err_codes) {
+      if (!isTRUE(overwrite)) {
+        message("Asset already exists on ", tag, ": ", asset_name, " - skipping.")
+        return(rsd)
+      }
+      matched <- purrr::keep(release$assets, ~ identical(.x$name, asset_name))
+      asset_id <- if (length(matched) > 0) {
+        as.character(matched[[1]]$id)
+      } else {
+        assets <- get_all_assets(owner = r[[1]], repo = r[[2]], release_id = release$id, token = .token)
+        matched_all <- purrr::keep(assets, ~ identical(.x$name, asset_name))
+        if (length(matched_all) > 0) as.character(matched_all[[1]]$id) else NA_character_
+      }
+      if (is.na(asset_id) || !nzchar(asset_id)) {
+        stop("Could not locate existing asset ID for ", asset_name, " on ", tag)
+      }
+      gh::gh(
+        "DELETE /repos/:owner/:repo/releases/assets/:id",
+        owner = r[[1]], repo = r[[2]], id = asset_id, .token = .token
+      )
+      rsd <- post_asset()
+    }
+  }
+
+  if (httr::http_error(rsd)) {
+    err_text <- tryCatch(httr::content(rsd, as = "text", encoding = "UTF-8"), error = function(e) "")
+    stop(sprintf("GitHub upload failed for %s on %s (HTTP %s): %s", asset_name, tag, httr::status_code(rsd), err_text))
+  }
+
   print(paste0("Status CODE: ", httr::status_code(rsd)))
-  # Handle response
-  httr::warn_for_status(rsd)
-  return(rsd)
+  rsd
+}
+
+pb_upload_file_fr <- function (file, repo, tag, .token = gh::gh_token(), releases = NULL, dir = NULL, skip = FALSE) {
+  file_path <- do.call(file.path, compact(list(dir, file)))
+  ensure_and_upload_release_asset(
+    file_path = file_path,
+    repo = repo,
+    tag = tag,
+    overwrite = !isTRUE(skip),
+    .token = .token
+  )
 }
 
 if_not_null <- function(x, expr, default = FALSE) {
@@ -716,7 +762,7 @@ get_full_release <- function() {
 
 
 
-source("https://raw.githubusercontent.com/favstats/appendornot/master/R/save.R")
+source("save_helper.R")
 
 # Function to generate and save an encryption key to the environment
 generate_and_store_key <- function() {
@@ -1000,14 +1046,14 @@ retrieve_reports_data <- function(country_code,
     stop("Parameter `country_code` is required.")
   }
   
-  if (missing(timeframe) || !timeframe %in% c("yesterday", "7", "30", "90", "lifelong")) {
+  if (missing(timeframe)) {
     stop("`timeframe` must be one of: 'yesterday', '7', '30', '90', or 'lifelong'.")
   }
-  
-  # switch() dispatches by position when given a number, so a numeric 90 picks
-  # the 90th branch (there are five) and silently yields character(0) - which
-  # builds a suffix-less URL and 404s with a misleading "status code" message.
+  # switch() dispatches by position when given a number, so convert first.
   timeframe <- as.character(timeframe)
+  if (!timeframe %in% c("yesterday", "7", "30", "90", "lifelong")) {
+    stop("`timeframe` must be one of: 'yesterday', '7', '30', '90', or 'lifelong'.")
+  }
 
   # Map timeframe to the corresponding suffix
   timeframe_suffix <- switch(timeframe,
@@ -1016,47 +1062,39 @@ retrieve_reports_data <- function(country_code,
                              "30" = "-last_30_days",
                              "90" = "-last_90_days",
                              "lifelong" = "-lifelong")
-  
-  # Construct the full URL
-  url <- paste0(base_url, country_code, timeframe_suffix)
-  
-  # Fetch the data
-  response <- httr::GET(url)
-  
-  # Check for successful response
-  if (httr::status_code(response) != 200) {
-    stop("Failed to retrieve data for: ", timeframe, ". Status code: ", httr::status_code(response))
+  tf_name <- sub("^-", "", timeframe_suffix)
+  base_tag <- paste0(country_code, timeframe_suffix)
+
+  m <- regmatches(base_url, regexpr("[^/]+/[^/]+(?=/releases/)", base_url, perl = TRUE))
+  repo <- if (length(m) == 1 && nzchar(m)) m else "favstats/meta_ad_reports2"
+
+  assets <- list_sharded_release_assets(repo = repo, base_tag = base_tag) %>%
+    dplyr::filter(stringr::str_detect(filename, "\\.rds$"))
+
+  if (nrow(assets) == 0) {
+    return(tibble::tibble(
+      file_name = character(),
+      file_size = character(),
+      timestamp = character(),
+      tag = character(),
+      country = character(),
+      timeframe = character(),
+      day = as.Date(character())
+    ))
   }
-  
-  # Parse the response content as HTML
-  content <- httr::content(response, as = "text", encoding = "UTF-8")
-  html_content <- xml2::read_html(content)
-  
-  # Extract data elements
-  asset_table <- parse_release_assets(html_content)
-  
-  suppressWarnings(
-    # Process the content into a structured format
-    processed <- asset_table %>%
-      dplyr::filter(filename != "Source code") %>%
-      dplyr::mutate(release = paste0(country_code, timeframe_suffix)) %>%
-      dplyr::mutate_all(as.character) %>%
-      dplyr::rename(tag = release,
-                    file_name = filename) %>%
-      dplyr::arrange(dplyr::desc(tag)) %>%
-      tidyr::separate(
-        tag,
-        into = c("country", "timeframe"),
-        remove = F,
-        sep = "-"
-      ) %>%
-      dplyr::filter(stringr::str_detect(file_name, "rds")) %>%
-      dplyr::mutate(day  = stringr::str_remove(file_name, "\\.rds|\\.zip|\\.parquet") %>% lubridate::ymd()) %>%
-      dplyr::arrange(desc(day))     
-  )
-  
-  
-  return(processed)
+
+  assets %>%
+    dplyr::transmute(
+      file_name = filename,
+      file_size = file_size,
+      timestamp = timestamp,
+      tag = release,
+      country = as.character(country_code),
+      timeframe = as.character(tf_name),
+      day = day
+    ) %>%
+    dplyr::distinct(country, timeframe, day, .keep_all = TRUE) %>%
+    dplyr::arrange(dplyr::desc(day))
 }
 
 #' Retrieve Metadata for Targeting Data
@@ -1089,40 +1127,44 @@ retrieve_targeting_metadata <- function(country_code,
     stop("Parameter `country_code` is required.")
   }
   
-  if (missing(timeframe) || !timeframe %in% c("7", "30", "90")) {
+  if (missing(timeframe)) {
     stop("`timeframe` must be one of: '7', '30', or '90'.")
   }
-  
-  # Timeframe suffix for filtering
-  timeframe_suffix <- paste0("-last_", timeframe, "_days")
-  
-  # Construct the full URL
-  url <- paste0(base_url, country_code, timeframe_suffix)
-  
-  # Fetch the data
-  response <- httr::GET(url)
-  
-  if (httr::status_code(response) != 200) {
-    stop("Failed to retrieve metadata from: ", url, ". Status code: ", httr::status_code(response))
+  timeframe <- as.character(timeframe)
+  if (!timeframe %in% c("7", "30", "90")) {
+    stop("`timeframe` must be one of: '7', '30', or '90'.")
   }
-  
-  html_content <- xml2::read_html(httr::content(response, as = "text", encoding = "UTF-8"))
-  
-  asset_table <- parse_release_assets(html_content)
-  
-  metadata <- asset_table %>%
-    dplyr::filter(filename != "Source code") %>%
-    dplyr::mutate(release = paste0(country_code, timeframe_suffix)) %>%
-    dplyr::mutate_all(as.character) %>%
-    dplyr::rename(tag = release, file_name = filename) %>%
-    dplyr::arrange(desc(tag)) %>%
-    tidyr::separate(tag, into = c("cntry", "tframe"), sep = "-", remove = FALSE) %>%
-    dplyr::mutate(ds = stringr::str_remove(file_name, "\\.rds|\\.zip|\\.parquet")) %>%
-    dplyr::distinct(cntry, ds, tframe) %>%
+
+  tframe_name <- paste0("last_", timeframe, "_days")
+  base_tag <- paste0(country_code, "-", tframe_name)
+
+  m <- regmatches(base_url, regexpr("[^/]+/[^/]+(?=/releases/)", base_url, perl = TRUE))
+  repo <- if (length(m) == 1 && nzchar(m)) m else "favstats/meta_ad_targeting"
+
+  assets <- list_sharded_release_assets(repo = repo, base_tag = base_tag) %>%
+    dplyr::filter(stringr::str_detect(filename, "\\.parquet$"))
+
+  if (nrow(assets) == 0) {
+    return(tibble::tibble(
+      cntry = character(),
+      ds = character(),
+      tframe = character(),
+      tag = character(),
+      file_name = character()
+    ))
+  }
+
+  assets %>%
+    dplyr::transmute(
+      cntry = as.character(country_code),
+      ds = stringr::str_remove(filename, "\\.rds|\\.zip|\\.parquet"),
+      tframe = tframe_name,
+      tag = release,
+      file_name = filename
+    ) %>%
+    dplyr::distinct(cntry, ds, tframe, .keep_all = TRUE) %>%
     tidyr::drop_na(ds) %>%
-    dplyr::arrange(desc(ds))  
-  
-  return(metadata)
+    dplyr::arrange(dplyr::desc(ds))
 }
 
 
@@ -1153,62 +1195,57 @@ get_targeting_db2 <- function(the_cntry, tf, ds, remove_nas = T, verbose = F) {
   if (missing(the_cntry) || missing(tf) || missing(ds)) {
     stop("All parameters (`the_cntry`, `tf`, `ds`) are required.")
   }
-  
-  # Construct the URL
-  url <- paste0(
-    "https://github.com/favstats/meta_ad_targeting/releases/download/",
-    the_cntry,        # Country code
-    "-last_", tf,     # Timeframe in days
-    "_days/",         # Fixed URL segment
-    ds,               # Date or identifier
-    ".parquet"        # File extension
-  )
-  
-  if(verbose){
-    message("Constructed URL: ", url)
-  }
-  
-  # Create a temporary file
+
+  tf_num <- readr::parse_number(as.character(tf))
+  ds_str <- as.character(ds)
+  yr <- suppressWarnings(as.integer(substr(ds_str, 1, 4)))
+  base_tag <- paste0(the_cntry, "-last_", tf_num, "_days")
+  tags <- if (!is.na(yr) && yr >= 2026L) c(paste0(base_tag, "-", yr), base_tag) else base_tag
+
   tmp_file <- tempfile(fileext = ".parquet")
-  
-  # Attempt to download and read the parquet file
-  tryCatch({
-    # Download the file
-    if(verbose) message("Downloading file...")
-    download.file(url, tmp_file, mode = "wb", quiet = !verbose)
-    
-    if(verbose) message("Reading parquet file...")
-    data <- arrow::read_parquet(tmp_file)
-    
-    # Clean up temporary file
-    unlink(tmp_file)
-    
-    if(verbose){
-      message("Data successfully retrieved.")
+  on.exit({
+    if (file.exists(tmp_file)) {
+      unlink(tmp_file)
     }
-    
-    if(remove_nas){
-      if("no_data" %in% names(data)){
+  }, add = TRUE)
+
+  for (tag in tags) {
+    url <- paste0(
+      "https://github.com/favstats/meta_ad_targeting/releases/download/",
+      tag, "/",
+      ds_str, ".parquet"
+    )
+    if (verbose) {
+      message("Constructed URL: ", url)
+    }
+
+    data <- tryCatch({
+      if (verbose) message("Downloading file...")
+      download.file(url, tmp_file, mode = "wb", quiet = !verbose)
+      if (verbose) message("Reading parquet file...")
+      arrow::read_parquet(tmp_file)
+    }, error = function(e) {
+      if (verbose) {
+        message("Error encountered for tag ", tag, ": ", e$message)
+      }
+      NULL
+    })
+
+    if (!is.null(data)) {
+      if (verbose) {
+        message("Data successfully retrieved.")
+      }
+      if (remove_nas && "no_data" %in% names(data)) {
         data <- data %>% dplyr::filter(is.na(no_data))
-        if(verbose){
+        if (verbose) {
           message("Missing data successfully removed.")
         }
       }
+      return(data)
     }
-    return(data)
-    
-  }, error = function(e) {
-    # Clean up temporary file in case of error
-    unlink(tmp_file)
-    if(verbose) {
-      message("Error encountered: ", e$message)
-    }
-    # Return empty tibble instead of error
-    return(tibble::tibble())
-  }, finally = {
-    # Ensure temporary file is cleaned up
-    unlink(tmp_file)
-  })
+  }
+
+  tibble::tibble()
 }
 
 # # Define example parameters
@@ -1276,60 +1313,69 @@ get_report_db <- function(the_cntry, timeframe, ds, verbose = FALSE) {
   if (missing(the_cntry) || missing(timeframe) || missing(ds)) {
     stop("All parameters (`the_cntry`, `timeframe`, `ds`) are required.")
   }
-  
-  # Construct the timeframe string
-  if (is.numeric(timeframe)) {
-    tf_string <- paste0("-last_", timeframe, "_days")
-  } else if (timeframe %in% c("yesterday", "lifelong")) {
-    tf_string <- paste0("-", timeframe)
+
+  tf_raw <- as.character(timeframe)
+  if (tf_raw %in% c("7", "30", "90")) {
+    tf_string <- paste0("-last_", tf_raw, "_days")
+  } else if (tf_raw %in% c("last_7_days", "last_30_days", "last_90_days", "yesterday", "lifelong")) {
+    tf_string <- paste0("-", tf_raw)
   } else {
-    stop("Invalid `timeframe` value. Must be numeric (e.g., 30, 90) or 'yesterday' / 'lifelong'.")
+    stop("Invalid `timeframe` value. Must be 7/30/90, 'last_*_days', 'yesterday', or 'lifelong'.")
   }
-  
-  # Construct the file name
-  file_name <- paste0(ds, ".rds")
-  
-  # Construct the URL
-  url <- paste0(
-    "https://github.com/favstats/meta_ad_reports2/releases/download/",
-    the_cntry, tf_string, "/",
-    file_name
-  )
-  
-  # Temporary file path
+
+  ds_str <- as.character(ds)
+  file_name <- paste0(ds_str, ".rds")
+  base_tag <- paste0(the_cntry, tf_string)
+  yr <- suppressWarnings(as.integer(substr(ds_str, 1, 4)))
+
+  candidate_urls <- if (!is.na(yr) && yr >= 2026L) {
+    c(
+      paste0("https://github.com/favstats/meta_ad_reports2/releases/download/", base_tag, "-", yr, "/", file_name),
+      paste0("https://github.com/favstats/meta_ad_reports2/releases/download/", base_tag, "/", file_name)
+    )
+  } else {
+    c(paste0("https://github.com/favstats/meta_ad_reports2/releases/download/", base_tag, "/", file_name))
+  }
+  if (!is.na(ds_str) && ds_str <= "2025-07-05") {
+    candidate_urls <- c(
+      candidate_urls,
+      paste0("https://github.com/favstats/meta_ad_reports/releases/download/", base_tag, "/", file_name)
+    )
+  }
+
   temp_file <- tempfile(fileext = ".rds")
-  
-  if (verbose) {
-    message("Constructed URL: ", url)
-    message("Downloading to temporary file: ", temp_file)
-  }
-  
-  # Attempt to download and read the RDS file
-  tryCatch({
-    download.file(url, destfile = temp_file, mode = "wb")
-    if (verbose) {
-      message("File successfully downloaded.")
-    }
-    
-    # Read the RDS file
-    data <- readRDS(temp_file)
-    if (verbose) {
-      message("Data successfully read from the RDS file.")
-    }
-    
-    # Return the data
-    return(data)
-  }, error = function(e) {
-    stop("Failed to retrieve or parse the RDS file. Error: ", e$message)
-  }, finally = {
-    # Ensure the temporary file is deleted
+  on.exit({
     if (file.exists(temp_file)) {
       file.remove(temp_file)
       if (verbose) {
         message("Temporary file deleted.")
       }
     }
-  })
+  }, add = TRUE)
+
+  last_error <- NULL
+  for (url in candidate_urls) {
+    if (verbose) {
+      message("Constructed URL: ", url)
+      message("Downloading to temporary file: ", temp_file)
+    }
+    res <- tryCatch({
+      download.file(url, destfile = temp_file, mode = "wb", quiet = !verbose)
+      if (verbose) {
+        message("File successfully downloaded.")
+      }
+      data <- readRDS(temp_file)
+      if (verbose) {
+        message("Data successfully read from the RDS file.")
+      }
+      return(data)
+    }, error = function(e) {
+      last_error <<- e$message
+      NULL
+    })
+  }
+
+  stop("Failed to retrieve or parse the RDS file. Error: ", last_error)
 }
 
 

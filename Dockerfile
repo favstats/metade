@@ -1,4 +1,4 @@
-FROM rocker/tidyverse:4.1.2
+FROM rocker/tidyverse:4.4.2
 
 WORKDIR /workspace
 
@@ -6,27 +6,21 @@ WORKDIR /workspace
 RUN apt-get update && apt-get install -y \
     git \
     curl \
+    jq \
     libssl-dev \
     libcurl4-openssl-dev \
     libxml2-dev \
     libharfbuzz-dev \
     libfribidi-dev \
-    libudunits2-dev \
-    libgdal-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Set arrow environment variables
 ENV LIBARROW_MINIMAL=false
 ENV NOT_CRAN=true
 
-# Copy your R scripts into the image
-COPY *.R /workspace/
-COPY data /workspace/data
-
-# Install R packages efficiently including arrow
-RUN R -e 'options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(), paste(getRversion(), R.version["platform"], R.version["arch"], R.version["os"]))); install.packages("arrow", repos = "https://packagemanager.rstudio.com/all/__linux__/focal/latest")' \
-    && R -e 'arrow::install_arrow()' \
-    && install2.r --error \
+# Install R packages (rocker/tidyverse 4.4.2 uses Posit binary package manager by default)
+RUN install2.r --error --skipinstalled \
+    arrow \
+    data.table \
     httr \
     httr2 \
     remotes \
@@ -46,10 +40,12 @@ RUN R -e 'options(HTTPUserAgent = sprintf("R/%s R (%s)", getRversion(), paste(ge
     prettydoc \
     DT \
     piggyback \
-    openssl
+    openssl \
+    gh
 
-# Create necessary directories
-RUN mkdir -p /workspace/historic && mkdir -p /workspace/targeting
+# Copy R scripts and data into the image
+COPY *.R /workspace/
+COPY data /workspace/data
 
-# Set working directory permissions
-RUN chmod -R 777 /workspace
+# Create necessary directories and permissions
+RUN mkdir -p /workspace/historic /workspace/targeting && chmod -R 777 /workspace

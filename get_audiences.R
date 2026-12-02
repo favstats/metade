@@ -1,7 +1,7 @@
 library(tidyverse)
 
 writeLines("INIT", "status.txt")  # Save status
-source("https://raw.githubusercontent.com/favstats/appendornot/refs/heads/master/R/save.R")
+source("save_helper.R")
 
 # Define time frame values
 tf_values <- c("7", "30", "90")
@@ -72,25 +72,30 @@ skip <- F
 if(nrow(params)==0) skip <- T
 
 if(skip){
-  print(paste0(outcome, " not found. Skipping"))
+  print(paste0(outcome, " not found or already completed. Skipping"))
+  writeLines("ALL_DONE", "status.txt")
 } else {
   # Loop over each (timeframe, country) pair
-  for (i in seq_len(nrow(params))) {
+  for (param_idx in seq_len(nrow(params))) {
     
     
     try({
-      the_result <- read_csv("the_result.csv")
+      the_result <- read_csv("the_result.csv", col_types = cols(cntry = col_character(), the_ds = col_character(), the_tf = col_character(), should_continue = col_logical()))
       print(the_result)
     })
     
     
-    tf <- params$tf[i]
-    the_cntry <- params$the_cntry[i]
+    tf <- as.character(params$tf[param_idx])
+    the_cntry <- as.character(params$the_cntry[param_idx])
     
     print(glue::glue("🔄 Processing: {the_cntry} - Last {tf} Days"))
     
-    # if(readLines("status.txt")!="VPN_ROTATION_NEEDED"){
-    
+    rm(list = intersect(ls(), c(
+      "last7", "latest", "then_this", "new_ds", "to_get", "thosearethere",
+      "latest_elex", "latest_ds", "election_dat", "new_elex",
+      "the_rows_to_be_checked", "the_status_code", "togetstuff", "report_matched"
+    )))
+    writeLines("RUNNING", "status.txt")
     
     consecutive_error_count <- 0
     
@@ -136,7 +141,7 @@ if(skip){
       
       try({
         
-        timeframes <- c("yesterday", "7", "30", "90")
+        timeframes <- c("yesterday", "7", "30", "90", "lifelong")
         # Create all combinations of country codes and timeframes
         combinations <- expand.grid(country_code = the_cntry, timeframe = timeframes, stringsAsFactors = FALSE)
         
@@ -144,41 +149,61 @@ if(skip){
         ress <- pmap(combinations, ~ retrieve_reports_data(..1, ..2))
         
         # Combine results into a single data frame
-        latest <- bind_rows(ress)      
+        latest <- bind_rows(ress)
         
-        
-        then_this <- latest %>%
-          group_by(country, timeframe) %>%
-          slice(1) %>%
-          ungroup() %>% 
-          filter(str_detect(timeframe, "last_90_days"))
-        
-        
-        last7 <- get_report_db(the_cntry, timeframe = 90, then_this$day) %>%
-          mutate(sources = "report") %>%
-          mutate(party = "unknown")
+        if (nrow(latest) > 0) {
+          then_this <- latest %>%
+            filter(timeframe %in% c("last_90_days", "lifelong")) %>%
+            arrange(match(timeframe, c("last_90_days", "lifelong")), desc(day)) %>%
+            slice(1)
+          
+          if (nrow(then_this) > 0) {
+            last7 <- get_report_db(
+              the_cntry,
+              timeframe = ifelse(then_this$timeframe[1] == "lifelong", "lifelong", 90),
+              as.character(then_this$day[1])
+            ) %>%
+              mutate(sources = "report") %>%
+              mutate(party = "unknown")
+          }
+        }
         
       })
       
+      if (!exists("latest")) {
+        latest <- tibble()
+      }
       if (!exists("last7")) {
         last7 <- tibble()
       }
       
       
-      togetstuff <- last7 %>% 
-        select(contains("page_id") , contains("amount")) %>% 
-        set_names("page_id", "spend") %>% 
-        mutate(spend = parse_number(spend)) %>% 
-        arrange(desc(spend))
+      togetstuff <- if (nrow(last7) > 0 && "page_id" %in% names(last7) && any(str_detect(names(last7), "amount"))) {
+        last7 %>%
+          select(contains("page_id"), contains("amount")) %>%
+          select(1, 2) %>%
+          set_names("page_id", "spend") %>%
+          mutate(page_id = as.character(page_id), spend = parse_number(as.character(spend))) %>%
+          arrange(desc(spend))
+      } else {
+        tibble(page_id = character(), spend = numeric())
+      }
       
+      probe_page_ids <- unique(c(togetstuff$page_id, "47217143218", "106359662726593"))
       
-      
-      for (i in seq_along(togetstuff$page_id)) {
-        # Get insights for the current page ID
-        jb <- get_page_insights(
-          togetstuff$page_id[i], 
-          timeframe = glue::glue("LAST_90_DAYS"), 
-          include_info = "targeting_info"
+      for (pid in probe_page_ids) {
+        probe_iso2c <- if (pid %in% togetstuff$page_id) the_cntry else "US"
+        jb <- tryCatch(
+          get_page_insights(
+            pid,
+            timeframe = glue::glue("LAST_90_DAYS"),
+            include_info = "targeting_info",
+            iso2c = probe_iso2c
+          ),
+          error = function(e) {
+            message("Probe error for ", pid, ": ", e$message)
+            NULL
+          }
         )
         
         # Ensure `jb` is not NULL before proceeding
@@ -187,50 +212,62 @@ if(skip){
           # If `jb` is empty, move to next iteration
           if (nrow(jb) == 0) {
             next
-          } 
+          }
           
           # Check if API block occurred due to login issues
-          if (if_not_null(jb$error, str_detect(str_to_lower(jb$error), "log in"))) {
+          if (isTRUE(if_not_null(jb$error, any(str_detect(str_to_lower(jb$error), "log in"), na.rm = TRUE)))) {
             message("❌ API Block or No Data! Exiting early...")
             writeLines("VPN_ROTATION_NEEDED", "status.txt")  # Save status
             break  # Stop execution
-          } 
-          
-          # Extract `new_ds` value safely
-          new_ds <- jb %>% 
-            arrange(ds) %>% 
-            slice(1) %>% 
-            pull(ds)
-          
-          # If `new_ds` is valid, break loop
-          if (!is.null(new_ds)) {
-            break
           }
-        } 
+          
+          if ("ds" %in% names(jb)) {
+            candidate_ds <- jb %>%
+              arrange(ds) %>%
+              slice(1) %>%
+              pull(ds)
+            if (length(candidate_ds) > 0 && !is.na(candidate_ds[1]) && nzchar(as.character(candidate_ds[1]))) {
+              new_ds <- as.character(candidate_ds[1])
+              break
+            }
+          }
+        }
       }
       
-      if(readLines("status.txt")=="VPN_ROTATION_NEEDED"){
+      if (identical(readLines("status.txt", warn = FALSE)[1], "VPN_ROTATION_NEEDED")) {
         break
       }
       
-      to_get <- latest %>%
-        filter(day == new_ds) %>%
-        filter(str_detect(timeframe, tf))
+      if (!exists("new_ds") || is.null(new_ds) || length(new_ds) == 0 || is.na(new_ds[1]) || !nzchar(new_ds[1])) {
+        message("⚠️ Could not determine new_ds for ", the_cntry, " tf=", tf, "; skipping.")
+        next
+      }
+      
+      to_get <- if (nrow(latest) > 0) {
+        latest %>%
+          filter(day == lubridate::ymd(new_ds[1])) %>%
+          filter(timeframe == paste0("last_", tf, "_days"))
+      } else {
+        tibble()
+      }
       
       if (nrow(to_get) != 0) {
-        # debugonce(retrieve_reports_data)
-        last7 <- get_report_db(the_cntry, readr::parse_number(to_get$timeframe), to_get$day)
+        last7 <- get_report_db(the_cntry, as.numeric(tf), as.character(to_get$day[1])) %>%
+          mutate(sources = "report") %>%
+          mutate(party = "unknown")
         
-        togetstuff <-
-          last7 %>% select(page_id , contains("amount")) %>%
-          set_names("page_id", "spend") %>%
-          mutate(spend = parse_number(spend)) %>%
-          arrange(desc(spend))
+        if (nrow(last7) > 0 && "page_id" %in% names(last7) && any(str_detect(names(last7), "amount"))) {
+          togetstuff <- last7 %>%
+            select(contains("page_id"), contains("amount")) %>%
+            select(1, 2) %>%
+            set_names("page_id", "spend") %>%
+            mutate(page_id = as.character(page_id), spend = parse_number(as.character(spend))) %>%
+            arrange(desc(spend))
+        }
         
         report_matched = T
       } else {
         report_matched = F
-        
       }
       
       print("################ LATEST TARGETING DATA ################")
@@ -240,11 +277,14 @@ if(skip){
         # Combine results into a single data frame
         thosearethere <- retrieve_targeting_metadata(the_cntry, tf)
         
-        try({
-          
-          latest_elex <- get_targeting_db2(the_cntry, tf, thosearethere$ds[1], verbose = T)
-          
-        })
+        if (nrow(thosearethere) > 0) {
+          try({
+            latest_elex <- get_targeting_db2(the_cntry, tf, thosearethere$ds[1], verbose = T)
+          })
+          latest_ds <- thosearethere$ds[1]
+        } else {
+          latest_ds <- NA_character_
+        }
         
         if (!exists("latest_elex")) {
           latest_elex <- tibble()
@@ -254,30 +294,26 @@ if(skip){
           latest_elex <- latest_elex %>% mutate(ds = "")
         }
         
-        latest_ds <- thosearethere$ds[1]
-        
       })
       
-      if(exists("the_result")){
-        status <- the_result %>% 
-          filter(the_ds == latest_ds) %>% 
-          filter(cntry == the_cntry) %>% 
-          filter(the_tf == tf)        
+      if (!exists("latest_elex")) {
+        latest_elex <- tibble()
+      }
+      if (!exists("latest_ds") || is.null(latest_ds) || length(latest_ds) == 0 || is.na(latest_ds)) {
+        latest_ds <- "2023-01-01"
+      }
+      
+      if (exists("the_result") && nrow(the_result) > 0 && exists("latest_ds") && !is.na(latest_ds)) {
+        status <- the_result %>%
+          filter(the_ds == latest_ds, cntry == the_cntry, as.character(the_tf) == as.character(tf)) %>%
+          tail(1)
       } else {
         status <- tibble(should_continue = TRUE)
       }
       
-      if(nrow(status)!=0){
-        if(!status$should_continue){
-          print("ABBRUCH: This DS already passed a couple of times.")
-          break
-        }
-      }
-      
-      if (!exists("latest_ds")) {
-        latest_ds <- "2023-01-01"
-      } else if (is.na(latest_ds)) {
-        latest_ds <- "2023-01-01"
+      if (nrow(status) > 0 && !isTRUE(status$should_continue[1])) {
+        print("ABBRUCH: This DS already passed a couple of times.")
+        next
       }
       
       
@@ -399,15 +435,24 @@ if(skip){
         mutate(total_n = n()) %>% 
         filter(page_id != 0) 
       
+      if (nrow(all_dat) == 0) {
+        message("⚠️ No pages to scrape for ", the_cntry, " tf=", tf, "; skipping.")
+        next
+      }
       
       the_amount <- all_dat %>% names() %>% keep(~str_detect(.x, "amount_spent")) %>% .[1]
       
       
-      
-      all_dat <- all_dat %>% 
-        mutate(amount_spent = parse_number(as.character(all_dat[[the_amount]]))) %>% 
-        arrange(desc(amount_spent)) %>%
-        distinct(page_id, .keep_all = T)
+      if (!is.na(the_amount) && the_amount %in% names(all_dat)) {
+        all_dat <- all_dat %>% 
+          mutate(amount_spent = parse_number(as.character(all_dat[[the_amount]]))) %>% 
+          arrange(desc(amount_spent)) %>%
+          distinct(page_id, .keep_all = T)
+      } else {
+        all_dat <- all_dat %>%
+          mutate(amount_spent = NA_real_) %>%
+          distinct(page_id, .keep_all = T)
+      }
       
       
       saveRDS(all_dat, "data/all_dat.rds")
@@ -518,8 +563,8 @@ if(skip){
           })
           
           if (
-            if_not_null(the_error, str_detect(str_to_lower(the_error), "log in")) | 
-            if_not_null(result$error, str_detect(str_to_lower(result$error), "log in"))
+            isTRUE(if_not_null(the_error, any(str_detect(str_to_lower(the_error), "log in"), na.rm = TRUE))) || 
+            isTRUE(if_not_null(result$error, any(str_detect(str_to_lower(result$error), "log in"), na.rm = TRUE)))
           ) {
             message("❌ API Block! Exiting early...")
             writeLines("VPN_ROTATION_NEEDED", "status.txt")  # Save status
@@ -689,94 +734,88 @@ if(skip){
           
           if(nrow(election_dat)!=0){
             election_dat <- election_dat %>%
-              mutate_at(vars(contains("total_spend_formatted")), ~ parse_number(as.character(.x))) 
+              mutate_at(vars(contains("total_spend_formatted")), ~ parse_number(as.character(.x)))
+            
+            if(is.null(election_dat$page_id) && "internal_id" %in% names(election_dat)){
+              election_dat$page_id <- election_dat$internal_id
+            }
+            
+            election_dat <- election_dat %>%
+              left_join(all_dat %>% mutate(page_id = as.character(page_id)))
+            
+            print(glue::glue("Number of Rows: {nrow(election_dat)}"))
+            
+            dir.create(paste0("historic/",  as.character(new_ds)), recursive = T)
+            
+            arrow::write_parquet(election_dat, paste0(current_date, ".parquet"))
+          } else {
+            print("Number of Rows: 0")
           }
-          
-          if(is.null(election_dat$page_id)){
-            election_dat$page_id <- election_dat$internal_id
-          }
-          
-          
-          election_dat <- election_dat %>% 
-            left_join(all_dat)
-          
-          
-          print(glue::glue("Number of Rows: {nrow(election_dat)}"))
-          
-          dir.create(paste0("historic/",  as.character(new_ds)), recursive = T)
-          
-          
-          arrow::write_parquet(election_dat, paste0(current_date, ".parquet"))
           
           
         }
       })
       
       
-      the_tag <- paste0(the_cntry, "-", "last_", tf, "_days")
-      the_date <- new_ds
+      vpn_blocked <- identical(readLines("status.txt", warn = FALSE)[1], "VPN_ROTATION_NEEDED")
       
-      
-      releases <- readRDS("data/releases.rds")
+      the_date <- as.character(new_ds[1])
+      the_year <- substr(the_date, 1, 4)
+      the_tag <- paste0(the_cntry, "-", "last_", tf, "_days-", the_year)
       
       cntry_name <- full_cntry_list %>%
         filter(iso2c == the_cntry) %>%
         pull(country)
+      if (length(cntry_name) == 0) {
+        cntry_name <- the_cntry
+      }
       
-      if(!(the_tag %in% releases$tag_name)){
+      if (exists("election_dat") && is.data.frame(election_dat)) {
+        if ("no_data" %in% names(election_dat)) {
+          election_dat <- election_dat %>% filter(is.na(no_data))
+        }
+        if ("error" %in% names(election_dat)) {
+          election_dat <- election_dat %>% select(-error)
+        }
+      } else {
+        election_dat <- tibble()
+      }
+      
+      if (exists("latest_elex") && is.data.frame(latest_elex)) {
+        if ("no_data" %in% names(latest_elex)) {
+          latest_elex <- latest_elex %>% filter(is.na(no_data))
+        }
+        if ("error" %in% names(latest_elex)) {
+          latest_elex <- latest_elex %>% select(-error)
+        }
+      } else {
+        latest_elex <- tibble()
+      }
+      
+      can_upload <- (!vpn_blocked || (exists("new_elex") && is.data.frame(new_elex) && nrow(new_elex) > 0)) &&
+        file.exists(paste0(current_date, ".parquet")) &&
+        nrow(election_dat) > 0 &&
+        !(identical(latest_elex, election_dat))
+      
+      if (can_upload) {
+        
+        file.copy(paste0(current_date, ".parquet"),
+                  paste0(the_date, ".parquet"),
+                  overwrite = T)
+        
+        print(file.exists(paste0(the_date, ".parquet")))
+        print("################ UPLOAD FILE ################")
+        
         try({
-          pb_release_create_fr(
+          rsd <- ensure_and_upload_release_asset(
+            file_path = paste0(the_date, ".parquet"),
             repo = "favstats/meta_ad_targeting",
             tag = the_tag,
             body = paste0(
               "This release includes ",
-              cntry_name , " '", "last_", tf, "_days" , "' Meta ad target audiences."
-            ),
-            releases = releases
-          )    # Sys.sleep(5)
-        })
-      }
-      
-      
-      file.copy(paste0(current_date, ".parquet"),
-                paste0(the_date, ".parquet"),
-                overwrite = T)
-      
-      print(file.exists(paste0(the_date, ".parquet")))
-      
-      if("no_data" %in% names(election_dat)){
-        election_dat <- election_dat %>% filter(is.na(no_data))
-      }
-      
-      if("no_data" %in% names(latest_elex)){
-        latest_elex <- latest_elex %>% filter(is.na(no_data))
-      }
-      
-      if("error" %in% names(latest_elex)){
-        latest_elex <- latest_elex %>% select(-error)
-      }      
-      
-      if("error" %in% names(election_dat)){
-        election_dat <- election_dat %>% select(-error)
-      }      
-      
-      
-      if(!(identical(latest_elex, election_dat))){
-        
-        print("################ UPLOAD FILE ################")
-        
-        
-        try({
-          # print(paste0(the_date, ".rds"))
-          # print(the_tag)
-          # debugonce(pb_upload_file_fr)
-          rsd <- pb_upload_file_fr(
-            paste0(the_date, ".parquet"),
-            repo = "favstats/meta_ad_targeting",
-            tag = the_tag,
-            releases = releases
+              cntry_name[1], " 'last_", tf, "_days' Meta ad target audiences (", the_year, ")."
+            )
           )
-          # pb_upload_file_fr(paste0(the_date, ".zip"), repo = "favstats/meta_ad_reports", tag = the_tag, releases = full_repos)
           try({
             the_status_code <- httr::status_code(rsd)
           })
@@ -784,13 +823,17 @@ if(skip){
         
         print(paste0("################ UPLOADED FILE ################: ", the_cntry))
         
-        
       } else {
-        print("File is identical, will not be uploaded")
+        if (vpn_blocked) {
+          print("VPN rotation needed and no new data; skipping upload")
+        } else {
+          print("File is identical or empty, will not be uploaded")
+        }
       }
       
-      # file.remove(paste0(the_date, ".parquet"))
-      
+      if (file.exists(paste0(the_date, ".parquet"))) {
+        file.remove(paste0(the_date, ".parquet"))
+      }
       
       gc()
       
@@ -828,8 +871,17 @@ if(skip){
       }
     }
     
-    if(!exists("the_rows_to_be_checked")){
-      the_rows_to_be_checked <- tibble()
+    if(!exists("election_dat") || !is.data.frame(election_dat)){
+      election_dat <- tibble()
+    }
+    if(!exists("togetstuff") || !is.data.frame(togetstuff)){
+      togetstuff <- tibble(page_id = character(), spend = numeric())
+    }
+    if(!exists("report_matched")){
+      report_matched <- FALSE
+    }
+    if(!exists("the_rows_to_be_checked") || is.data.frame(the_rows_to_be_checked)){
+      the_rows_to_be_checked <- 0L
     } 
     
     if(!exists("the_status_code")){
@@ -848,39 +900,55 @@ if(skip){
                                      the_rows_to_be_checked, election_dat, new_elex,
                                      pushed_successfully, togetstuff, report_matched) {
       # Check if ds was already present
-      ds_present <- ifelse(new_ds == latest_ds, "Yes", "No")
+      ds_present <- ifelse(identical(as.character(new_ds), as.character(latest_ds)), "Yes", "No")
       
       # Calculate statistics
-      total_rows <- length(unique(election_dat$page_id))
-      new_rows <- length(unique(new_elex$page_id))
+      total_rows <- if ("page_id" %in% names(election_dat)) length(unique(election_dat$page_id)) else 0L
+      new_rows <- if ("page_id" %in% names(new_elex)) length(unique(new_elex$page_id)) else 0L
       lag_days <- as.numeric(Sys.Date() - lubridate::ymd(new_ds))
       
-      election_dat$amount_spent <- as.numeric(election_dat$amount_spent)
+      if ("amount_spent" %in% names(election_dat)) {
+        election_dat$amount_spent <- suppressWarnings(as.numeric(election_dat$amount_spent))
+      } else {
+        election_dat$amount_spent <- numeric(nrow(election_dat))
+      }
       
       # Spending coverage statistics
-      page_ids_in_togetstuff <- sum(togetstuff$page_id %in% election_dat$page_id)
-      total_spend_in_togetstuff <- sum(togetstuff$spend, na.rm = TRUE)
-      election_dat <- distinct(election_dat, page_id, .keep_all = T)
-      covered_spend <- sum(election_dat$amount_spent[election_dat$page_id %in% togetstuff$page_id], na.rm = TRUE)
+      page_ids_in_togetstuff <- if ("page_id" %in% names(election_dat) && "page_id" %in% names(togetstuff)) {
+        sum(togetstuff$page_id %in% election_dat$page_id)
+      } else {
+        0L
+      }
+      total_spend_in_togetstuff <- if ("spend" %in% names(togetstuff)) sum(togetstuff$spend, na.rm = TRUE) else 0
+      if ("page_id" %in% names(election_dat)) {
+        election_dat <- distinct(election_dat, page_id, .keep_all = T)
+        covered_spend <- sum(election_dat$amount_spent[election_dat$page_id %in% togetstuff$page_id], na.rm = TRUE)
+      } else {
+        covered_spend <- 0
+      }
       
-      spend_coverage_pct <- round((covered_spend / total_spend_in_togetstuff) * 100)
+      spend_coverage_pct <- if (total_spend_in_togetstuff > 0) round((covered_spend / total_spend_in_togetstuff) * 100) else 0
       coverage_status <- ifelse(spend_coverage_pct == 100, "✅", "❌")
       
       # Check GitHub push status
-      push_status <- ifelse(pushed_successfully, "✅ Yes", "❌ No")
-      report_status <- ifelse(report_matched, "✅ Yes", "❌ No")
+      push_status <- ifelse(isTRUE(pushed_successfully %in% c(200L, 201L, TRUE)), "✅ Yes", "❌ No")
+      report_status <- ifelse(isTRUE(report_matched), "✅ Yes", "❌ No")
+      vpn_blocked <- identical(readLines("status.txt", warn = FALSE)[1], "VPN_ROTATION_NEEDED")
       
       
       # 🛑 Decision: Should the workflow continue?
-      if (page_ids_in_togetstuff == nrow(togetstuff) | new_rows == 0) {
-        should_continue <- F
+      if (vpn_blocked) {
+        should_continue <- TRUE
+        reason <- "🟡 VPN rotation needed; continuing on next IP."
+      } else if (page_ids_in_togetstuff == nrow(togetstuff) || new_rows == 0) {
+        should_continue <- FALSE
         reason <- if (page_ids_in_togetstuff == nrow(togetstuff)) {
           "🔴 All required Page IDs were already retrieved, nothing new to check."
         } else {
           "🔴 No new Page IDs were added in this run, no updates needed."
         }
       } else {
-        should_continue <- T
+        should_continue <- TRUE
         reason <- if (new_rows > 0) {
           "🟢 New Page IDs were added, requiring additional runs."
         } else {
@@ -897,17 +965,38 @@ if(skip){
       ))
       
       
-      if (should_continue) {
-        writeLines("changes_detected", glue::glue("status_{tf}.txt"))
-        print(glue::glue("Status for timeframe {tf}: changes_detected"))
-      } else {
-        writeLines("no_changes", glue::glue("status_{tf}.txt"))
-        print(glue::glue("Status for timeframe {tf}: no_changes"))
+      if (!vpn_blocked) {
+        if (should_continue) {
+          writeLines("changes_detected", glue::glue("status_{tf}.txt"))
+          print(glue::glue("Status for timeframe {tf}: changes_detected"))
+        } else {
+          writeLines("no_changes", glue::glue("status_{tf}.txt"))
+          print(glue::glue("Status for timeframe {tf}: no_changes"))
+        }
       }
       
-      the_result <- tibble(cntry = the_cntry, the_ds = latest_ds, the_tf = tf, should_continue)
-      
-      save_csv(the_result, path = "the_result.csv")      
+      new_result_row <- tibble(
+        cntry = as.character(the_cntry),
+        the_ds = as.character(latest_ds),
+        the_tf = as.character(tf),
+        should_continue = as.logical(should_continue)
+      )
+      if (file.exists("the_result.csv")) {
+        existing_res <- readr::read_csv(
+          "the_result.csv",
+          col_types = cols(
+            cntry = col_character(),
+            the_ds = col_character(),
+            the_tf = col_character(),
+            should_continue = col_logical()
+          )
+        ) %>%
+          filter(!(cntry == new_result_row$cntry & the_ds == new_result_row$the_ds & the_tf == new_result_row$the_tf))
+        combined_res <- bind_rows(existing_res, new_result_row)
+      } else {
+        combined_res <- new_result_row
+      }
+      readr::write_csv(combined_res, "the_result.csv")
       
       should_continue <- ifelse(should_continue, "✅ Yes", "❌ No")
       
@@ -931,22 +1020,26 @@ if(skip){
 
       
       # Construct the full message
-      the_message <- glue::glue(
+      the_message <- as.character(glue::glue(
         "🔹 *{stage}* 🔹\n",
         "🌍 *Country:* {cntry}\n",
         "⏳ *Timeframe:* {tf}\n",
         "🕒 *Time:* {Sys.time()}\n",
         "{details}"
-      )
+      ))
       
       print(the_message)
       
       # Send the message to Telegram
-      url <- paste0("https://api.telegram.org/bot", Sys.getenv("TELEGRAM_BOT_ID"), "/sendMessage")
-      out <<- httr::POST(url, body = list(chat_id = Sys.getenv("TELEGRAM_GROUP_ID"), text = the_message, parse_mode = "Markdown"), encode = "form")
-      if (httr::http_error(out)) {
-        print(httr::content(out))
-        print(httr::headers(out))
+      bot_id <- Sys.getenv("TELEGRAM_BOT_ID")
+      group_id <- Sys.getenv("TELEGRAM_GROUP_ID")
+      if (nzchar(bot_id) && nzchar(group_id) && length(the_message) == 1 && nzchar(the_message)) {
+        url <- paste0("https://api.telegram.org/bot", bot_id, "/sendMessage")
+        out <<- httr::POST(url, body = list(chat_id = group_id, text = the_message, parse_mode = "Markdown"), encode = "form")
+        if (httr::http_error(out)) {
+          print(httr::content(out))
+          print(httr::headers(out))
+        }
       }
       
       # # Data for the tibble
@@ -1122,11 +1215,30 @@ if(skip){
     
     print("################ VERY END ################")
     
+    if (identical(readLines("status.txt", warn = FALSE)[1], "VPN_ROTATION_NEEDED")) {
+      message("🔄 Breaking country/tf loop for VPN rotation.")
+      break
+    }
     
-    # } else {
-    #   break
-    # }
-    
+  }
+  
+  if (!identical(readLines("status.txt", warn = FALSE)[1], "VPN_ROTATION_NEEDED")) {
+    done_all <- TRUE
+    if (file.exists("the_result.csv")) {
+      res_check <- readr::read_csv(
+        "the_result.csv",
+        col_types = cols(
+          cntry = col_character(),
+          the_ds = col_character(),
+          the_tf = col_character(),
+          should_continue = col_logical()
+        )
+      )
+      if (nrow(res_check) > 0 && any(res_check$should_continue, na.rm = TRUE)) {
+        done_all <- FALSE
+      }
+    }
+    writeLines(if (done_all) "ALL_DONE" else "PASS_COMPLETE", "status.txt")
   }
   
 }

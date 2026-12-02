@@ -5,15 +5,18 @@ on:
     branches:
       - main
   schedule:
-    - cron: '0 */1 * * *'  # Runs every 6 hours (00:00, 06:00, 12:00, 18:00 UTC)
+    - cron: '15 0,6,12,18 * * *'
   workflow_dispatch:
 
+concurrency:
+  group: vpn-scraper-${{ github.workflow }}
+  cancel-in-progress: false
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
     env:
-      GITHUB_PAT: ${{ secrets.GH_PAT }}      
+      GITHUB_PAT: ${{ secrets.GH_PAT }}
     permissions:
       contents: read
       packages: write
@@ -24,6 +27,9 @@ jobs:
         with:
           fetch-depth: 0
           token: ${{ secrets.GH_PAT }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Log in to GitHub Container Registry
         env:
@@ -43,35 +49,21 @@ jobs:
           context: .
           push: true
           tags: ghcr.io/${{ github.repository }}/r-scraper:latest
-          
-          
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
   run-scraper:
     needs: build-and-push
     runs-on: ubuntu-latest
-    name: run-${{ matrix.group.name }}  # ✅ Correctly reference the group name
-
-    strategy:
-      matrix:
-        group:
-          - { name: "Western-Europe", index: 0 }
-          # - { name: "Americas", index: 1 }
-          # - { name: "Asia-Pacific", index: 2 }
-          # - { name: "Eastern-Europe", index: 3 }
-          # - { name: "Middle-East", index: 4 }
-          # - { name: "Central-Asia", index: 5 }
-          # - { name: "Southern-Africa", index: 6 }
-          # - { name: "Western-Africa", index: 7 }
-          # - { name: "Caribbean", index: 8 }
-          
+    timeout-minutes: 300
     env:
-      GITHUB_PAT: ${{ secrets.GH_PAT }}      
+      GITHUB_PAT: ${{ secrets.GH_PAT }}
       TELEGRAM_BOT_ID: ${{ secrets.TELEGRAM_BOT_ID }}
       TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
-      WHO_TARGETS_TOKEN: ${{ secrets.WHO_TARGETS_TOKEN }}   
-      R_LIBS_USER: /github/home/r-libs
+      WHO_TARGETS_TOKEN: ${{ secrets.WHO_TARGETS_TOKEN }}
     permissions:
       contents: read
-      
+
     steps:
       - name: Setup - Checkout repo
         uses: actions/checkout@v4
@@ -79,18 +71,11 @@ jobs:
           fetch-depth: 0
           token: ${{ secrets.GH_PAT }}
 
-      - name: Create directories
+      - name: Prepare workspace directories
         run: |
-          sudo mkdir -p /github/home/r-libs
-          sudo chmod 777 /github/home/r-libs
           mkdir -p data historic targeting
           chmod -R 777 .
 
-      # Set up Docker networking
-      - name: Setup Docker Network
-        run: docker network create vpn-network
-
-      # Pull the pre-built R image
       - name: Log in to GitHub Container Registry
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -103,211 +88,169 @@ jobs:
           done
           exit 1
 
-      - name: Pull Pre-built R Image
-        run: docker pull ghcr.io/${{ github.repository }}/r-scraper:latest
+      - name: Pull container images
+        run: |
+          docker pull ghcr.io/${{ github.repository }}/r-scraper:latest
+          docker pull ghcr.io/bubuntux/nordlynx:latest
 
-      # Set up VPN container
-      - name: Run NordVPN Container
+      - name: Exchange NordVPN token for NordLynx private key
         env:
           NORDVPN_TOKEN: ${{ secrets.NORDVPN_TOKEN }}
         run: |
-          COUNTRIES=("Albania" "Algeria" "Andorra" "Angola" "Argentina" "Armenia"
-                       "Australia" "Austria" "Azerbaijan" "Bahamas" "Bahrain" "Bangladesh" "Belgium"
-                       "Belize" "Bermuda" "Bhutan" "Bolivia" "Bosnia_And_Herzegovina" "Brazil"
-                       "Brunei_Darussalam" "Bulgaria" "Cambodia" "Canada" "Cayman_Islands" "Chile"
-                       "Colombia" "Costa_Rica" "Croatia" "Cyprus" "Czech_Republic" "Denmark"
-                       "Dominican_Republic" "Ecuador" "Egypt" "El_Salvador" "Estonia" "Finland"
-                       "France" "Georgia" "Germany" "Ghana" "Greece" "Greenland" "Guam"
-                       "Guatemala" "Honduras" "Hong_Kong" "Hungary" "Iceland" "India" "Indonesia"
-                       "Ireland" "Isle_Of_Man" "Israel" "Italy" "Jamaica" "Japan" "Jersey"
-                       "Jordan" "Kazakhstan" "Kenya" "Kuwait" "Lao_Peoples_Democratic_Republic"
-                       "Latvia" "Lebanon" "Liechtenstein" "Lithuania" "Luxembourg" "Malaysia"
-                       "Malta" "Mexico" "Moldova" "Monaco" "Mongolia" "Montenegro" "Morocco"
-                       "Mozambique" "Myanmar" "Nepal" "Netherlands" "New_Zealand" "Nigeria"
-                       "North_Macedonia" "Norway" "Pakistan" "Panama" "Papua_New_Guinea"
-                       "Paraguay" "Peru" "Philippines" "Poland" "Portugal" "Puerto_Rico"
-                       "Romania" "Senegal" "Serbia" "Singapore" "Slovakia" "Slovenia"
-                       "South_Africa" "South_Korea" "Spain" "Sri_Lanka" "Sweden" "Switzerland"
-                       "Taiwan" "Thailand" "Trinidad_And_Tobago" "Tunisia" "Turkey" "Ukraine"
-                       "United_Arab_Emirates" "United_Kingdom" "United_States" "Uruguay"
-                       "Uzbekistan" "Venezuela" "Vietnam")
-          RANDOM_COUNTRY=${COUNTRIES[$RANDOM % ${#COUNTRIES[@]}]}
-          echo "Selected VPN Country: $RANDOM_COUNTRY"
-          
-          docker run -d --name nordvpn \
-            --cap-add=NET_ADMIN \
-            --cap-add=NET_RAW \
-            --network vpn-network \
-            -e TOKEN=$NORDVPN_TOKEN \
-            -e CONNECT=$RANDOM_COUNTRY \
-            -e TECHNOLOGY=NordLynx \
-            ghcr.io/bubuntux/nordvpn
+          set -euo pipefail
+          if [ -z "${NORDVPN_TOKEN:-}" ]; then
+            echo "::error::NORDVPN_TOKEN secret is empty"
+            exit 1
+          fi
+          HTTP_CODE=$(curl -sS -o /tmp/nord_creds.json -w "%{http_code}" -u "token:${NORDVPN_TOKEN}" https://api.nordvpn.com/v1/users/services/credentials)
+          if [ "$HTTP_CODE" != "200" ]; then
+            echo "::error::NordVPN credentials API returned HTTP ${HTTP_CODE} (token may be expired or invalid)"
+            rm -f /tmp/nord_creds.json
+            exit 1
+          fi
+          PRIVKEY=$(jq -r '.nordlynx_private_key // empty' /tmp/nord_creds.json)
+          rm -f /tmp/nord_creds.json
+          if [ -z "$PRIVKEY" ]; then
+            echo "::error::NordVPN credentials response missing nordlynx_private_key"
+            exit 1
+          fi
+          echo "::add-mask::${PRIVKEY}"
+          (umask 077 && printf '%s\n' "$PRIVKEY" > /tmp/nordlynx.key)
+          echo "Successfully obtained NordLynx private key."
 
-      - name: Start R Container
+      - name: Run scraper with NordLynx VPN rotation
         run: |
-          docker run -d --name r-dev \
-            --network container:nordvpn \
-            -e GITHUB_PAT=${{ secrets.GH_PAT }} \
-            -e TELEGRAM_BOT_ID=${{ secrets.TELEGRAM_BOT_ID }} \
-            -e TELEGRAM_GROUP_ID=${{ secrets.TELEGRAM_GROUP_ID }} \
-            -v ${PWD}/data:/workspace/data \
-            -v ${PWD}/historic:/workspace/historic \
-            -v ${PWD}/targeting:/workspace/targeting \
-            -v /github/home/r-libs:/r-libs \
-            ghcr.io/${{ github.repository }}/r-scraper:latest tail -f /dev/null
+          set -euo pipefail
+          COUNTRY_JOBS="DE FR NL BE LU SE AT FI DK IE NO CH LI IS MT CY PT ES IT GR GB BY AX GI GG JE IM FO SJ GL AR CL PE CO VE UY PY PA CR DO GT SV HN BO EC BZ GF PM PR RE NZ JP KR SG HK TW MY VN PH TH MM KH LA TL PG KI TO WS VU ID CN MO MN MP NC NU NF PW GU UM PL CZ SK HU BG RO SI HR EE LV LT MD MK BA RS AL ME XK UA RU EG SA AE QA KW JO IL LB OM IQ SY PS YE DZ MA TN LY BH IR SD KZ TM UZ TJ KG GE AM AZ TR AF PK NP BD LK MV ZA NG KE GH MA SN RW UG MW TZ ZM ZW NA LS BW SZ AO MG MZ BI KM SC MU BF BJ BI ML MR NE TG GM GN SL LR CV ST GQ GA CG CF TD CM CI CD SO ER DJ ET EH SS AG AI BB BS BM GD JM KN LC VC TT KY MS VG VI WF YT GP MF BL DM MQ SX AD MC SM VA FM MH NR TV FJ CK TK CX CC AQ HM BV TF GS SH PN SB TC BN BT FK GW GY HT NI SR"
+          RUNNER_IP=$(curl -fsSL --max-time 15 https://api.ipify.org)
+          echo "Host runner IP: $RUNNER_IP"
 
-      - name: Wait for VPN to Establish
-        run: |
-          for i in {1..10}; do
-            VPN_STATUS=$(docker exec nordvpn nordvpn status 2>&1 || echo "Error")
-            echo "VPN Status Output: $VPN_STATUS"
+          curl -fsSL --max-time 15 https://api.nordvpn.com/v1/servers/countries > /tmp/nord_countries.json
+          COUNTRY_COUNT=$(jq 'length' /tmp/nord_countries.json)
+          echo "Loaded $COUNTRY_COUNT NordVPN countries."
 
-            if echo "$VPN_STATUS" | grep -q "Connected"; then
-              echo "✅ VPN Connected!"
+          rotate_vpn() {
+            local prev_ip="${1:-}"
+            local attempt idx cid cname recs station pubkey poll_i candidate_ip
+            VPN_IP=""
+
+            for attempt in $(seq 1 15); do
+              idx=$((RANDOM % COUNTRY_COUNT))
+              cid=$(jq -r ".[$idx].id" /tmp/nord_countries.json)
+              cname=$(jq -r ".[$idx].name" /tmp/nord_countries.json)
+              echo "NordLynx rotation attempt ${attempt}/15: trying ${cname} (country_id=${cid})..."
+
+              recs=$(curl -fsSL --max-time 15 "https://api.nordvpn.com/v1/servers/recommendations?filters%5Bservers_technologies%5D%5Bidentifier%5D=wireguard_udp&filters%5Bcountry_id%5D=${cid}&limit=5" || true)
+              station=$(jq -r '.[0].station // empty' <<< "$recs" 2>/dev/null || true)
+              pubkey=$(jq -r '.[0].technologies[]? | select(.identifier=="wireguard_udp") | .metadata[]? | select(.name=="public_key") | .value' <<< "$recs" 2>/dev/null | head -n 1 || true)
+
+              if [ -z "$station" ] || [ -z "$pubkey" ]; then
+                echo "No WireGuard server recommendation returned for ${cname}; trying another country."
+                continue
+              fi
+
+              docker rm -f nordlynx >/dev/null 2>&1 || true
+              docker run -d --name nordlynx \
+                --cap-add=NET_ADMIN \
+                --cap-add=NET_RAW \
+                --sysctl net.ipv4.conf.all.src_valid_mark=1 \
+                --sysctl net.ipv4.conf.all.rp_filter=2 \
+                --sysctl net.ipv6.conf.all.disable_ipv6=1 \
+                -v /tmp/nordlynx.key:/run/secrets/nordlynx.key:ro \
+                -e PRIVATE_KEY_FILE=/run/secrets/nordlynx.key \
+                -e PUBLIC_KEY="${pubkey}" \
+                -e END_POINT="${station}:51820" \
+                -e DNS="1.1.1.1,8.8.8.8" \
+                ghcr.io/bubuntux/nordlynx:latest >/dev/null
+
+              for poll_i in $(seq 1 6); do
+                sleep 3
+                candidate_ip=$(docker run --rm --network container:nordlynx ghcr.io/${{ github.repository }}/r-scraper:latest curl -fsSL --max-time 8 https://api.ipify.org 2>/dev/null || true)
+                if [ -n "$candidate_ip" ] && [ "$candidate_ip" != "$RUNNER_IP" ] && [ "$candidate_ip" != "$prev_ip" ]; then
+                  VPN_IP="$candidate_ip"
+                  echo "VPN connected via ${cname} (${station}): IP=${VPN_IP}"
+                  return 0
+                fi
+              done
+
+              echo "NordLynx tunnel check did not verify a new IP for ${cname}."
+              docker logs --tail 20 nordlynx || true
+            done
+
+            echo "All 15 nordlynx attempts failed; falling back to qmcgaw/gluetun:latest..."
+            docker rm -f nordlynx >/dev/null 2>&1 || true
+            docker run -d --name nordlynx \
+              --cap-add=NET_ADMIN \
+              --device /dev/net/tun:/dev/net/tun \
+              -e VPN_SERVICE_PROVIDER=nordvpn \
+              -e VPN_TYPE=wireguard \
+              -e WIREGUARD_PRIVATE_KEY="$(cat /tmp/nordlynx.key)" \
+              qmcgaw/gluetun:latest >/dev/null
+
+            for poll_i in $(seq 1 10); do
+              sleep 3
+              candidate_ip=$(docker run --rm --network container:nordlynx ghcr.io/${{ github.repository }}/r-scraper:latest curl -fsSL --max-time 8 https://api.ipify.org 2>/dev/null || true)
+              if [ -n "$candidate_ip" ] && [ "$candidate_ip" != "$RUNNER_IP" ] && [ "$candidate_ip" != "$prev_ip" ]; then
+                VPN_IP="$candidate_ip"
+                echo "VPN connected via gluetun fallback: IP=${VPN_IP}"
+                return 0
+              fi
+            done
+
+            docker logs --tail 40 nordlynx || true
+            echo "::error::Failed to establish a working VPN tunnel via both nordlynx and gluetun"
+            return 1
+          }
+
+          start_time=$(date +%s)
+          PREV_IP=""
+          rm -f status.txt
+
+          while true; do
+            elapsed_time=$(( $(date +%s) - start_time ))
+            echo "Elapsed time: $((elapsed_time / 3600))h $(((elapsed_time % 3600) / 60))m $((elapsed_time % 60))s"
+            if [ "$elapsed_time" -ge 16200 ]; then
+              echo "4.5-hour time limit reached. Exiting cleanly."
               break
             fi
 
-            echo "⏳ Waiting for VPN... Attempt $i/10"
-            sleep 3
+            rotate_vpn "$PREV_IP"
+            PREV_IP="$VPN_IP"
+
+            echo "Running get_audiences.R under VPN IP ${VPN_IP}..."
+            set +e
+            docker run --rm \
+              --network container:nordlynx \
+              -e GITHUB_PAT="${GITHUB_PAT}" \
+              -e TELEGRAM_BOT_ID="${TELEGRAM_BOT_ID}" \
+              -e TELEGRAM_GROUP_ID="${TELEGRAM_GROUP_ID}" \
+              -e WHO_TARGETS_TOKEN="${WHO_TARGETS_TOKEN}" \
+              -v "${PWD}:/workspace" \
+              -w /workspace \
+              ghcr.io/${{ github.repository }}/r-scraper:latest \
+              Rscript /workspace/get_audiences.R $COUNTRY_JOBS
+            R_EXIT=$?
+            set -e
+
+            STATUS=$(head -n 1 status.txt 2>/dev/null || echo "UNKNOWN")
+            echo "R_EXIT=$R_EXIT STATUS=$STATUS"
+
+            if [ "$R_EXIT" -ne 0 ] && [ "$STATUS" != "VPN_ROTATION_NEEDED" ]; then
+              echo "::error::get_audiences.R exited with status ${R_EXIT} (STATUS=${STATUS})"
+              exit "$R_EXIT"
+            fi
+
+            if [ "$STATUS" = "ALL_DONE" ]; then
+              echo "All country/timeframe pairs completed!"
+              break
+            fi
+
+            echo "Waiting 10 seconds before next VPN rotation..."
+            sleep 10
           done
 
-      - name: Infinite Loop Until Success
-        env:
-          MATRIX_INDEX: ${{ matrix.group.index }}
-        continue-on-error: true  # ✅ Ensures one job failure doesn’t fail all others
+      - name: Cleanup VPN container and temp files
+        if: always()
         run: |
-          # ✅ Use indexed arrays 
-          JOB_COUNTRIES=(
-            "DE FR NL BE LU SE AT FI DK IE NO CH LI IS MT CY PT ES IT GR GB BY AX GI GG JE IM FO SJ GL AR CL PE CO VE UY PY PA CR DO GT SV HN BO EC BZ GF PM PR RE NZ JP KR SG HK TW MY VN PH TH MM KH LA TL PG KI TO WS VU ID CN MO MN MP NC NU NF PW GU UM PL CZ SK HU BG RO SI HR EE LV LT MD MK BA RS AL ME XK UA RU EG SA AE QA KW JO IL LB OM IQ SY PS YE DZ MA TN LY BH IR SD KZ TM UZ TJ KG GE AM AZ TR AF PK NP BD LK MV ZA NG KE GH MA SN RW UG MW TZ ZM ZW NA LS BW SZ AO MG MZ BI KM SC MU BF BJ BI ML MR NE TG GM GN SL LR CV ST GQ GA CG CF TD CM CI CD SO ER DJ ET EH SS AG AI BB BS BM GD JM KN LC VC TT KY MS VG VI WF YT GP MF BL DM MQ SX AD MC SM VA FM MH NR TV FJ CK TK CX CC AQ HM BV TF GS SH PN SB TC BN BT FK GW GY HT NI SR"
-          )
-
-          # ✅ Correct way to access array element
-          COUNTRY_JOBS="${JOB_COUNTRIES[$MATRIX_INDEX]}"
-          
-          echo "Processing countries: $COUNTRY_JOBS"
-
-          for CNTRY in $COUNTRY_JOBS; do 
-            echo "Processing country: $CNTRY"
-            start_time=$(date +%s)  # Record the start time
-  
-            get_current_ip() { 
-              docker exec r-dev curl -s ifconfig.me || echo "UNKNOWN"
-            }
-  
-            PREV_IP=$(get_current_ip)
-            echo "🌍 Initial IP: $PREV_IP"
-  
-            COUNTRIES=("Albania" "Algeria" "Andorra" "Angola" "Argentina" "Armenia"
-                       "Australia" "Austria" "Azerbaijan" "Bahamas" "Bahrain" "Bangladesh" "Belgium"
-                       "Belize" "Bermuda" "Bhutan" "Bolivia" "Bosnia_And_Herzegovina" "Brazil"
-                       "Brunei_Darussalam" "Bulgaria" "Cambodia" "Canada" "Cayman_Islands" "Chile"
-                       "Colombia" "Costa_Rica" "Croatia" "Cyprus" "Czech_Republic" "Denmark"
-                       "Dominican_Republic" "Ecuador" "Egypt" "El_Salvador" "Estonia" "Finland"
-                       "France" "Georgia" "Germany" "Ghana" "Greece" "Greenland" "Guam"
-                       "Guatemala" "Honduras" "Hong_Kong" "Hungary" "Iceland" "India" "Indonesia"
-                       "Ireland" "Isle_Of_Man" "Israel" "Italy" "Jamaica" "Japan" "Jersey"
-                       "Jordan" "Kazakhstan" "Kenya" "Kuwait" "Lao_Peoples_Democratic_Republic"
-                       "Latvia" "Lebanon" "Liechtenstein" "Lithuania" "Luxembourg" "Malaysia"
-                       "Malta" "Mexico" "Moldova" "Monaco" "Mongolia" "Montenegro" "Morocco"
-                       "Mozambique" "Myanmar" "Nepal" "Netherlands" "New_Zealand" "Nigeria"
-                       "North_Macedonia" "Norway" "Pakistan" "Panama" "Papua_New_Guinea"
-                       "Paraguay" "Peru" "Philippines" "Poland" "Portugal" "Puerto_Rico"
-                       "Romania" "Senegal" "Serbia" "Singapore" "Slovakia" "Slovenia"
-                       "South_Africa" "South_Korea" "Spain" "Sri_Lanka" "Sweden" "Switzerland"
-                       "Taiwan" "Thailand" "Trinidad_And_Tobago" "Tunisia" "Turkey" "Ukraine"
-                       "United_Arab_Emirates" "United_Kingdom" "United_States" "Uruguay"
-                       "Uzbekistan" "Venezuela" "Vietnam")
-                       
-                       
-            while true; do
-              current_time=$(date +%s)
-              elapsed_time=$((current_time - start_time))
-              elapsed_time_hr=$((elapsed_time / 3600))
-              elapsed_time_min=$(((elapsed_time % 3600) / 60))
-              elapsed_time_sec=$((elapsed_time % 60))
-  
-              echo "🕒 Time elapsed: ${elapsed_time_hr}h ${elapsed_time_min}m ${elapsed_time_sec}s"
-  
-              # Stop after 5 hours (GitHub Actions limit)
-              if [ "$elapsed_time" -ge 18000 ]; then
-                echo "🚫 5-hour time limit reached. Exiting."
-                break
-              fi
-              
-              # 🚀 **Run get_audiences.R for this country**
-              echo "🚀 Running get_audiences.R inside r-dev for $CNTRY..."
-              docker exec r-dev Rscript /workspace/get_audiences.R $COUNTRY_JOBS
-              EXIT_CODE=$?
-  
-  
-              # 🔄 **VPN Rotation after Running get_audiences.R**
-              echo "🔄 Rotating VPN after running get_audiences.R..."
-  
-              while true; do
-                RANDOM_COUNTRY=${COUNTRIES[$RANDOM % ${#COUNTRIES[@]}]}
-                echo "🌍 Connecting to: $RANDOM_COUNTRY"
-              
-                # Store previous IP before switching VPN
-                PREV_IP=$(docker exec r-dev curl -s ifconfig.me || echo "UNKNOWN")
-                echo "🔎 Previous IP: $PREV_IP"
-              
-                # Disconnect and force a reset, but handle case where it's already disconnected
-                docker exec nordvpn nordvpn disconnect || echo "No active connection."
-                sleep 5
-              
-                # Attempt to connect, retrying up to 100 times if connection fails
-                for attempt in {1..100}; do
-                  echo "🔄 Attempting to connect to: $RANDOM_COUNTRY (Attempt $attempt/100)"
-                  set +e  # Disable immediate exit on error
-                  CONNECT_OUTPUT=$(docker exec nordvpn nordvpn connect "$RANDOM_COUNTRY" 2>&1)
-                  EXIT_CODE=$?  # Capture exit code
-                  set -e  # Re-enable immediate exit on error                  
-                  echo "Past Connection Attempt. Now What?"
-
-                  if echo "$CONNECT_OUTPUT" | grep -q "Whoops!"; then
-                    echo "❌ VPN Connection Failed: $CONNECT_OUTPUT"
-                    sleep $((5**$attempt))  # Wait before retrying
-                  else
-                    echo "No _Whoops?_ Sleeping for 10..."
-
-                    sleep 10  # Give it time to stabilize
-                    
-                    echo "Check if VPN is actually connected"
-                    # Check if VPN is actually connected
-                    echo "❌ VPN Connection Failed: $CONNECT_OUTPUT"
-                    VPN_STATUS=$(docker exec nordvpn nordvpn status 2>&1 || echo "Error")
-                    echo "VPN Status Output: $VPN_STATUS"
-              
-                    if echo "$VPN_STATUS" | grep -q "Connected"; then
-                      # Check if IP has actually changed
-                      NEW_IP=$(docker exec r-dev curl -s ifconfig.me || echo "UNKNOWN")
-                      echo "🔎 New IP: $NEW_IP"
-              
-                      if [ "$NEW_IP" != "$PREV_IP" ] && [ "$NEW_IP" != "UNKNOWN" ]; then
-                        echo "✅ VPN Rotation Successful! New IP: $NEW_IP"
-                        break 2  # Exit both retry loop and main loop
-                      else
-                        echo "❌ VPN IP did not change. Trying another country..."
-                        break  # Exit attempt loop and try a new country
-                      fi
-                    fi
-                  fi
-              
-                  # If all 100 attempts fail, try a completely new country
-                  if [ "$attempt" -eq 100 ]; then
-                    echo "🚨 Failed to connect after 100 attempts. Trying a different country..."
-                    break  # Exit inner loop and select a new VPN server
-                  fi
-                done  # VPN retry loop ends
-              done  # VPN rotation loop ends
-  
-
-              echo "🔄 Completed one iteration. Restarting VPN change + get_audiences.R..."
-  
-              # Keep looping
-              echo "⏳ Waiting 30 seconds before the next iteration..."
-              sleep 30
-            done  # ✅ Outer WHILE loop ends
-  
-          done  # ✅ FOR loop ends
-          
+          docker rm -f nordlynx >/dev/null 2>&1 || true
+          rm -f /tmp/nordlynx.key /tmp/nord_creds.json /tmp/nord_countries.json
