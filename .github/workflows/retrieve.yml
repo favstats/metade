@@ -1,9 +1,6 @@
 name: VPN Rotation and Data Update
 
 on:
-  push:
-    branches:
-      - main
   schedule:
     - cron: '15 0,6,12,18 * * *'
   workflow_dispatch:
@@ -60,7 +57,6 @@ jobs:
       GITHUB_PAT: ${{ secrets.GH_PAT }}
       TELEGRAM_BOT_ID: ${{ secrets.TELEGRAM_BOT_ID }}
       TELEGRAM_GROUP_ID: ${{ secrets.TELEGRAM_GROUP_ID }}
-      WHO_TARGETS_TOKEN: ${{ secrets.WHO_TARGETS_TOKEN }}
     permissions:
       contents: read
 
@@ -208,7 +204,6 @@ jobs:
               -e GITHUB_PAT="${GITHUB_PAT}" \
               -e TELEGRAM_BOT_ID="${TELEGRAM_BOT_ID}" \
               -e TELEGRAM_GROUP_ID="${TELEGRAM_GROUP_ID}" \
-              -e WHO_TARGETS_TOKEN="${WHO_TARGETS_TOKEN}" \
               -v "${PWD}:/workspace" \
               -w /workspace \
               ghcr.io/${{ github.repository }}/r-scraper:latest \

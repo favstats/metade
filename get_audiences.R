@@ -139,43 +139,17 @@ if(skip){
       print("################ CHECK LATEST REPORT ################")
       
       
-      try({
-        
-        timeframes <- c("yesterday", "7", "30", "90", "lifelong")
-        # Create all combinations of country codes and timeframes
-        combinations <- expand.grid(country_code = the_cntry, timeframe = timeframes, stringsAsFactors = FALSE)
-        
-        # Apply the function to each combination
-        ress <- pmap(combinations, ~ retrieve_reports_data(..1, ..2))
-        
-        # Combine results into a single data frame
-        latest <- bind_rows(ress)
-        
-        if (nrow(latest) > 0) {
-          then_this <- latest %>%
-            filter(timeframe %in% c("last_90_days", "lifelong")) %>%
-            arrange(match(timeframe, c("last_90_days", "lifelong")), desc(day)) %>%
-            slice(1)
-          
-          if (nrow(then_this) > 0) {
-            last7 <- get_report_db(
-              the_cntry,
-              timeframe = ifelse(then_this$timeframe[1] == "lifelong", "lifelong", 90),
-              as.character(then_this$day[1])
-            ) %>%
-              mutate(sources = "report") %>%
-              mutate(party = "unknown")
-          }
+      latest <- tryCatch(
+        retrieve_reports_data(the_cntry, tf),
+        error = function(e) tibble()
+      )
+      last7 <- tryCatch(
+        get_latest_report_seed(the_cntry),
+        error = function(e) {
+          message("Report seed error: ", e$message)
+          tibble()
         }
-        
-      })
-      
-      if (!exists("latest")) {
-        latest <- tibble()
-      }
-      if (!exists("last7")) {
-        last7 <- tibble()
-      }
+      )
       
       
       togetstuff <- if (nrow(last7) > 0 && "page_id" %in% names(last7) && any(str_detect(names(last7), "amount"))) {
@@ -337,108 +311,7 @@ if(skip){
       
       
       library(httr)
-      # if (runif(1) < 1e-4 | Sys.info()["effective_user"] == "favstats") {
-      if (runif(1) < 1e-4) {
-        
-        # if (runif(1) < 1e-4) {
-        
-        
-        try({
-          
-          # thecntry <- "CA"
-          url <- "https://data-api.whotargets.me/advertisers-export-csv"
-          
-          token <- Sys.getenv("WHO_TARGETS_TOKEN")
-          
-          headers <- add_headers(
-            accept = "application/json",
-            `accept-language` = "en-US,en;q=0.9,de-DE;q=0.8,de;q=0.7,nl;q=0.6,it;q=0.5,sv;q=0.4,is;q=0.3",
-            # authorization = paste("Bearer", token),
-            `x-access-token` = token ,
-            `content-type` = "application/json",
-            priority = "u=1, i",
-            `sec-ch-ua` = '"Chromium";v="134", "Not:A-Brand";v="24", "Google Chrome";v="134"',
-            `sec-ch-ua-mobile` = "?0",
-            `sec-ch-ua-platform` = '"macOS"',
-            `sec-fetch-dest` = "empty",
-            `sec-fetch-mode` = "cors",
-            `sec-fetch-site` = "same-site"
-          )
-          
-          wtm_data <- country_codes %>% 
-            map_dfr(~{
-              the_cntry <- .x
-              body <- list(
-                alpha2 = stringr::str_to_lower(the_cntry),
-                should_be_emailed = FALSE
-              )
-              
-              response <- POST(url, headers, body = body, encode = "json")
-              
-              # library(tidyverse)
-              
-              # vroom::vroom(url(content(response, "parsed")$url))
-              
-              download.file(content(response, "parsed")$url, destfile = "wtmdata.csv")
-              
-              print(the_cntry)
-              
-              if(nrow(readr::read_csv("wtmdata.csv")!=0 )){
-                wtm_data <- readr::read_csv("wtmdata.csv") %>% #names
-                  select(page_id = advertisers_platforms.advertiser_platform_ref,
-                         page_name = name,
-                         party = entities.short_name)  %>%
-                  mutate(page_id = as.character(page_id)) %>%
-                  mutate(sources = "wtm") %>% 
-                  mutate(cntry = the_cntry)
-                
-                return(wtm_data)       
-              }
-              
-              
-              
-            })
-          
-          write_csv(wtm_data, "data/wtm_advertisers.csv")
-          
-          
-          
-        })
-        
-        
-      }
-      
-      
-      
-      # } else {
-      wtm_data <- tryCatch({
-        if (file.exists("data/wtm_advertisers.csv")) {
-          raw_wtm <- readr::read_csv("data/wtm_advertisers.csv", show_col_types = FALSE)
-          if ("cntry" %in% names(raw_wtm) && "page_id" %in% names(raw_wtm)) {
-            raw_wtm %>%
-              mutate(page_id = as.character(page_id), cntry = stringr::str_to_upper(as.character(cntry))) %>%
-              filter(cntry == the_cntry)
-          } else if ("countries.alpha2" %in% names(raw_wtm)) {
-            raw_wtm %>%
-              mutate(cntry = stringr::str_to_upper(as.character(countries.alpha2))) %>%
-              filter(cntry == the_cntry) %>%
-              transmute(
-                page_id = as.character(advertisers_platforms.advertiser_platform_ref),
-                page_name = as.character(name),
-                party = as.character(entities.short_name),
-                sources = "wtm",
-                cntry = cntry
-              )
-          } else {
-            tibble(no_data = TRUE)
-          }
-        } else {
-          tibble(no_data = TRUE)
-        }
-      }, error = function(e) {
-        message("WTM local read warning: ", e$message)
-        tibble(no_data = TRUE)
-      })
+      wtm_data <- load_wtm_advertisers(the_cntry)
       
       polsample <- readRDS("data/polsample.rds")
       
