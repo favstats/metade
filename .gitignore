@@ -2,4 +2,7 @@
 .Rhistory
 .RData
 .Ruserdata
+data/wtm_advertisers.csv
+wtmdata.csv
+wtm_advertisers.*
 
